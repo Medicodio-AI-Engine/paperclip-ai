@@ -14,6 +14,7 @@ import type { ClaudeProviderCycleItem } from "./claude-provider-turns.js";
 import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
@@ -22,6 +23,7 @@ import { stageManagedGrokCredential } from "./grok-credentials.js";
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { antigravityRouteChangeRefusal, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
 import type {
   AcpRuntimeOptions,
@@ -36,6 +38,7 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../runtime-context-materializer.js";
 import {
+  canonicalRunnerToolName,
   startRunnerToolBridge,
   type RunnerToolBridge,
   type RunnerToolBridgeOptions,
@@ -204,6 +207,10 @@ export interface AcpxRuntimePortOpenOptions {
   profile: QualifiedAcpxProfile;
   cwd: string;
   stateDirectory: string;
+  /** The Antigravity CLI's private `--gemini-dir` for this run (swarm route only). */
+  antigravityStateDirectory?: string;
+  /** Swarm route only: the Google channel and the connection account's digest (antigravitySwarmBinding). */
+  antigravitySwarm?: { channel: AntigravitySwarmChannel; accountDigest: string | null };
   providerSessionKey: string;
   permissionMode: NativeAcpxPermissionMode;
   readOnly?: boolean;
@@ -224,6 +231,8 @@ export interface AcpxRuntimePortOpenOptions {
   /** Abort provider admission and clean any runtime that resolves too late. */
   signal?: AbortSignal;
   mcpServers: readonly AcpxMcpServerBinding[];
+  /** Canonical names of the tools the runner-owned Paperclip bridge registered. */
+  paperclipTools?: readonly string[];
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
   /**
    * Transfer the provider cleanup proof before a failed open settles. The host
@@ -430,6 +439,8 @@ export class AcpxRuntimeHost {
       dependencies.retainAdmissionCleanup,
     ).catch(error => { throw recordAcpxAdmissionFailure(error, "binding"); });
     if (options.expectedIdentity) {
+      const routeChange = antigravityRouteChangeRefusal(options.agent, options.expectedIdentity.mode, binding.mode);
+      if (routeChange) throw routeChange;
       verifyExpectedAcpxIdentity(options.expectedIdentity, binding, null);
     }
     options.assertWorkspaceHeld?.();
@@ -442,15 +453,28 @@ export class AcpxRuntimeHost {
       );
     }
 
+    const swarmRoute = isAntigravitySwarmRoute(options.agent, binding.mode);
+    if (swarmRoute) {
+      const refusal = antigravitySwarmRouteRefusal({ environment: options.environment ?? {} });
+      if (refusal) throw refusal;
+    }
+    const swarmBinding = swarmRoute ? antigravitySwarmBinding(options.environment ?? {}) : null;
+    let swarmStateDirectory: string | null = null;
     const installation = await runAbortableAdmissionStage(
       options.signal,
       () =>
         dependencies.verifyInstallation
           ? dependencies.verifyInstallation(profile)
-          : verifyAcpxProfileInstallation(profile, options.candidateAdmission),
+          : swarmRoute
+            // The trusted /swarm turn runs the pinned Antigravity CLI, not the registry server.
+            ? verifyAntigravitySwarmInstallation(() => {
+              if (swarmStateDirectory === null) throw new Error("Antigravity CLI state directory is not prepared");
+              return swarmStateDirectory;
+            }, { channel: swarmBinding!.channel })
+            : verifyAcpxProfileInstallation(profile, options.candidateAdmission),
       dependencies.retainAdmissionCleanup,
     ).catch(error => { throw recordAcpxAdmissionFailure(error, "installation"); });
-    if (installation.commandDigest !== profile.commandDigest) {
+    if (!swarmRoute && installation.commandDigest !== profile.commandDigest) {
       throw new Error("Verified ACPX installation does not match its profile");
     }
     let admissionSucceeded = false;
@@ -539,7 +563,7 @@ export class AcpxRuntimeHost {
           reportFailure: (failure) =>
             dependencies.reportRetainedCleanupFailure(failure),
         });
-      } else if (options.agent === "antigravity") {
+      } else if (options.agent === "antigravity" && !swarmRoute) {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
           acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
@@ -589,6 +613,11 @@ export class AcpxRuntimeHost {
       if (options.agent !== "antigravity") assertAcpxProfileEnvironment(options.agent, sandbox.launchEnvironment);
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
+      if (swarmRoute) {
+        swarmStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        await mkdir(swarmStateDirectory, { recursive: true, mode: 0o700 });
+        launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
+      }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
       // resumed process receives the newly registered copy; collection already
@@ -668,8 +697,11 @@ export class AcpxRuntimeHost {
             signal: options.signal,
             acquire: () => startRunnerToolBridge({
               ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
               preserveToolNames: options.assignedMcpTransport === "prp",
               preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2 and refuses its whole toolbox otherwise.
+              ...(swarmRoute ? { schemaPatternDialect: "re2" as const } : {}),
             }),
             resource: "tool_bridge",
             releaseLate: (lateToolBridge) => lateToolBridge.close(),
@@ -698,6 +730,8 @@ export class AcpxRuntimeHost {
             profile,
             cwd: binding.workspacePath,
             stateDirectory: sandbox.stateDirectory,
+            ...(swarmStateDirectory === null ? {} : { antigravityStateDirectory: swarmStateDirectory }),
+            ...(swarmBinding === null ? {} : { antigravitySwarm: swarmBinding }),
             providerSessionKey: binding.profileSessionKey,
             restoringSession: options.expectedIdentity !== undefined,
             permissionMode: binding.permissionMode,
@@ -723,6 +757,10 @@ export class AcpxRuntimeHost {
               ...(toolBridge ? [{ name: preconfigured ? `paperclip_runner_${binding.profileSessionKey.slice(-16)}` : "paperclip", url: toolBridge.url,
                 bearerToken: toolBridge.secret, runnerOwned: true }] : []),
             ],
+            // The bridge's own admitted names, one source: the run's tools,
+            // the reserved finish and block tools it adds itself, and any
+            // private tools.
+            ...(toolBridge ? { paperclipTools: toolBridge.admittedToolNames.map(canonicalRunnerToolName) } : {}),
             ...(options.onGoalUpdate === undefined
               ? {}
               : { onGoalUpdate: options.onGoalUpdate }),
