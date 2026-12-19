@@ -381,6 +381,10 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.agentId)
       .where(sql`${table.costAccountingPending} = true`)
       .concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`)
+      .concurrently(),
     companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
@@ -397,6 +401,22 @@ export const heartbeatRuns = pgTable(
         table.id.desc().nullsFirst(),
       )
       .where(sql`${table.status} IN ('queued', 'running')`)
+      .concurrently(),
+    companyAgentCreatedIdIdx: index("heartbeat_runs_company_agent_created_id_idx")
+      .on(
+        table.companyId,
+        table.agentId,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
+    companyIdAgentResponsibleUserIdx: index("heartbeat_runs_company_id_agent_responsible_user_idx")
+      .on(
+        table.agentId,
+        table.companyId,
+        table.id,
+        table.responsibleUserId,
+      )
       .concurrently(),
   }),
 );
