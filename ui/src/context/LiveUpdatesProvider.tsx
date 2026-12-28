@@ -902,10 +902,10 @@ function markNonVisibleIssueRunQueriesStale(
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
       invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
     }
   }
@@ -2411,6 +2411,16 @@ function invalidateActivityQueries(
     }
     return;
   }
+  if (action === "sidebar_preferences.pinned_navigation_updated") {
+    // Another client of this person changed pins. While a save runs here, skip
+    // the refetch so it cannot show a stale order: usePinnedNavigation reads
+    // the server again after its last save, which picks up this change.
+    const ownerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
+    if (ownerId && currentActor.userId && ownerId === currentActor.userId) {
+      const key = queryKeys.sidebarPreferences.pinnedNavigation(companyId, ownerId);
+      if (queryClient.isMutating({ mutationKey: key }) === 0) queryClient.invalidateQueries({ queryKey: key });
+    }
+  }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
     const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
@@ -2803,7 +2813,10 @@ function invalidateActivityQueries(
     const sourceIssueId = readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
-    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+    if (entityId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.context(entityId) });
+    }
     return;
   }
 
