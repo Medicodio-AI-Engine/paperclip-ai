@@ -25,7 +25,8 @@ import {
   createDb,
   heartbeatRuns,
   issueAttachments,
-  issueComments,
+  issueCommentReactions, issueComments,
+  fastResponseRequests,
   issueTreeHolds,
   issueReferenceMentions,
   issueThreadInteractions,
@@ -37,6 +38,10 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
+import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../modules/external-agents/direct-chat.js";
+import { currentChatMessageCondition } from "../services/current-chat-message.js";
+import { unqueuedExternalChatFeedbackIds } from "../services/dot-assignment-follow-up.js";
+import { withReplyContext } from "../services/comment-replies.js";
 import { activityService } from "../services/activity.js";
 import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
@@ -294,6 +299,9 @@ import {
       expect(addedEvents).toHaveLength(1);
 
       expect((await db.select().from(issueTreeHolds).where(eq(issueTreeHolds.id, pause.id)))[0].status).toBe("released");
+      const sent = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: "Hello", clientRequestId: randomUUID() });
+      expect(sent.status).toBe(201);
+      expect(await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.issueId, chatId))).toHaveLength(0);
       const local = await request(appFor()).post(path);
       expect(local.body.conversationUserId).toBe("local-board");
       await instanceSettingsService(db).updateExperimental({
@@ -307,6 +315,72 @@ import {
         enableAgentChat: true,
       });
     });
+    it("keeps replies, reactions and the update setting inside one person's chat", async () => {
+      const user = randomUUID();
+      const chat = await create(user), otherChat = await create();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active", membershipRole: "operator" });
+      await ensureHumanRoleDefaultGrants(db, { companyId, principalId: user, membershipRole: "operator", grantedByUserId: null });
+      const [asked, answered] = await db.insert(issueComments).values([
+        { companyId, issueId: chat.id, authorType: "user", authorUserId: user, body: "Which date?" },
+        { companyId, issueId: chat.id, authorType: "agent", authorAgentId: agentId, body: "Friday works." },
+      ]).returning();
+      const [foreign] = await db.insert(issueComments).values({ companyId, issueId: otherChat.id, authorType: "user", authorUserId: otherChat.conversationUserId, body: "Elsewhere" }).returning();
+      const appAs = (actor: Record<string, unknown>) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => { req.actor = actor as typeof req.actor; next(); });
+        app.use("/api", issueRoutes(db, {} as never));
+        app.use(errorHandler);
+        return app;
+      };
+      const board = (userId: string, companyIds = [companyId]) => ({ type: "board", userId, source: "session", companyIds,
+        memberships: companyIds.map(id => ({ companyId: id, status: "active", membershipRole: "owner" })) });
+      const run = await runFor(chat.id, asked.id), taskRun = await runFor(otherChat.id, foreign.id);
+      const agent = (runId: string) => ({ type: "agent", agentId, companyId, source: "agent_jwt", runId });
+      const owner = appAs(board(user)), reactions = `/api/issues/${chat.id}/comment-reactions`, settings = `/api/issues/${chat.id}/chat-settings`;
+
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body)
+        .toMatchObject({ commentId: answered.id, reactions: [{ emoji: "👍", actors: [{ type: "user", id: user }] }] });
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body.reactions[0].actors).toHaveLength(1);
+      expect((await request(appAs(agent(run.id))).post(reactions).send({ emoji: "🎉" })).body).toMatchObject({ commentId: asked.id });
+      const listed = (await request(owner).get(`/api/issues/${chat.id}/comments`)).body;
+      expect(listed.find((comment: { id: string }) => comment.id === asked.id).reactions).toMatchObject([{ emoji: "🎉", actors: [{ type: "agent" }] }]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍", remove: true })).body.reactions).toEqual([]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "not an emoji" })).status).toBe(400);
+      expect((await request(owner).post(reactions).send({ commentId: foreign.id, emoji: "👍" })).status).toBe(422);
+      expect((await request(appAs(board(randomUUID(), []))).post(reactions).send({ commentId: answered.id, emoji: "👍" })).status).toBe(404);
+
+      const [otherTask] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+      const [note] = await db.insert(issueComments).values({ companyId, issueId: otherTask.id, authorType: "user", authorUserId: user, body: "Thanks" }).returning();
+      const react = async (runId: string, remove: boolean) => (await request(appAs(agent(runId))).post(`/api/issues/${otherTask.id}/comment-reactions`)
+        .send({ commentId: note.id, emoji: "👍", remove })).status;
+      const statuses: number[] = [];
+      for (let turn = 0; turn < 21; turn += 1) statuses.push(await react(run.id, turn % 2 === 1));
+      expect(statuses).toEqual([...Array(20).fill(200), 429]);
+      expect(await react(randomUUID(), false)).toBeGreaterThanOrEqual(400);
+      expect(await db.select().from(issueCommentReactions).where(eq(issueCommentReactions.commentId, note.id))).toEqual([]);
+
+      expect((await request(owner).get(settings)).body).toMatchObject({ updateLevel: "results", updateNote: null });
+      expect((await request(appAs(agent(run.id))).put(settings).send({ updateLevel: "needs_me", updateNote: "only if you need me" })).body)
+        .toMatchObject({ updateLevel: "needs_me", updateNote: "only if you need me", updatedByType: "agent" });
+      expect((await request(appAs(agent(taskRun.id))).put(settings).send({ updateLevel: "results" })).status).toBe(403);
+      expect((await request(appAs(board(randomUUID(), []))).put(settings).send({ updateLevel: "results" })).status).toBe(404);
+      expect((await request(owner).get(settings)).body.updateLevel).toBe("needs_me");
+
+      const reply = await issueService(db).addComment(chat.id, "Then Friday.", { userId: user }, { replyToCommentId: answered.id });
+      expect(reply.replyToCommentId).toBe(answered.id);
+      expect((await withReplyContext(db, { companyId }, [{ id: reply.id, body: reply.body }]))[0].body).toContain('your message: "Friday works."');
+      await expect(issueService(db).addComment(chat.id, "Wrong chat", { userId: user }, { replyToCommentId: foreign.id })).rejects.toMatchObject({ status: 422 });
+
+      const [task] = await db.insert(issues).values({ companyId, title: "Book the hall", status: "backlog", createdByUserId: user }).returning();
+      const [question] = await db.insert(issueComments).values({ companyId, issueId: task.id, authorType: "agent", authorAgentId: agentId, body: "Which hall?" }).returning();
+      const update = (body: Record<string, unknown>) => request(owner).patch(`/api/issues/${task.id}`).send(body);
+      expect((await update({ comment: "The big one.", assigneeUserId: user, replyToCommentId: question.id })).body.comment).toMatchObject({ replyToCommentId: question.id });
+      expect((await update({ comment: "Lost.", title: "Changed", replyToCommentId: foreign.id })).status).toBe(422);
+      expect((await issueService(db).getById(task.id))?.title).toBe("Book the hall");
+      expect((await update({ title: "Changed", replyToCommentId: question.id })).status).toBe(400);
+    });
+
     it("deduplicates concurrent message retries and preserves recoverable delivery", async () => {
       const issue = await create();
       const clientRequestId = randomUUID();
@@ -332,6 +406,60 @@ import {
           { clientRequestId },
         ),
       ).rejects.toThrow(/different content/);
+    });
+    it("recognizes the pairing operator's first ordinary chat message after /new", async () => {
+      const operatorId = randomUUID();
+      const chat = await create(operatorId);
+      const binding = { companyId, agentId, operatorId, id: randomUUID(), generation: 1 };
+      const send = (body: string) => issueService(db).addComment(
+        chat.id, body, { userId: operatorId }, { clientRequestId: randomUUID() },
+      );
+      const old = await send("First session");
+      const reset = await send("/new");
+      expect((await prepareConversationTurn(db, await runFor(chat.id, reset.id))).reset).toBe(true);
+      const fresh = await send("Read the current report");
+      const { context } = await prepareConversationTurn(db, await runFor(chat.id, fresh.id));
+      const [current] = await db.select().from(issues).where(eq(issues.id, chat.id));
+      const run = { invocationSource: "on_demand" as const, contextSnapshot: context };
+      expect(current).toMatchObject({ conversationSessionGeneration: 1, conversationBoundaryCommentId: reset.id });
+      expect(fresh.conversationSessionGeneration).toBeNull();
+      await expect(isDirectOperatorChatMessage(db, binding, current, run)).resolves.toBe(true);
+      await expect(readDirectOperatorChatMessage(db, binding, current, run)).resolves.toEqual({ id: fresh.id, plainText: true });
+      await expect(unqueuedExternalChatFeedbackIds(db, binding, current!, old.createdAt)).resolves.toEqual([fresh.id]);
+      for (const id of [old.id, reset.id]) {
+        const previous = { ...run, contextSnapshot: { ...context, wakeCommentId: id, commentId: id } };
+        await expect(isDirectOperatorChatMessage(db, binding, current, previous)).resolves.toBe(false);
+      }
+    });
+    it("checks the exact reset boundary before inferring the session of unstamped messages", async () => {
+      const user = randomUUID();
+      const chat = await create(user);
+      const other = await create();
+      const comment = { companyId, issueId: chat.id, authorUserId: user, body: "Question", createdAt: new Date() };
+      const [before, reset, after, explicit] = Array.from({ length: 4 }, () => randomUUID()).sort();
+      const boundary = { ...comment, body: "\u00a0/new\n", conversationSessionGeneration: 1 };
+      const foreign = randomUUID();
+      await db.insert(issueComments).values([
+        { ...comment, id: before }, { ...boundary, id: reset }, { ...comment, id: after },
+        { ...comment, id: explicit, conversationSessionGeneration: 1 },
+        { ...comment, conversationSessionGeneration: 0 },
+        { ...comment, body: "\t/new ", createdAt: new Date(comment.createdAt.getTime() + 1) },
+        { ...boundary, id: foreign, issueId: other.id },
+      ]);
+      const messages = async (boundaryId: string | null) => {
+        await db.update(issues).set({ conversationSessionGeneration: 1, conversationBoundaryCommentId: boundaryId })
+          .where(eq(issues.id, chat.id));
+        const rows = await db.select({ id: issueComments.id }).from(issueComments)
+          .innerJoin(issues, eq(issues.id, issueComments.issueId))
+          .where(and(eq(issues.id, chat.id), currentChatMessageCondition(issues.conversationSessionGeneration)))
+          .orderBy(issueComments.id);
+        return rows.map(row => row.id);
+      };
+      expect(await messages(reset)).toEqual([after, explicit]);
+      expect(await messages(null)).toEqual([explicit]);
+      expect(await messages(foreign)).toEqual([]);
+      await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, reset!));
+      expect(await messages(reset!)).toEqual([]);
     });
     it("resets only this task, keeps history, and fences stale replies and retries", async () => {
       const issue = await create();
@@ -866,7 +994,7 @@ import {
       if (!scenario.ordinary) expect(after.conversationSessionGeneration).toBe(scenario.generation);
     });
 
-    it.each(["answered", "steered-answer", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
+    it.each(["answered", "steered-answer", "reacted", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
       const chat = await create();
       const svc = issueService(db);
       const first = await svc.addComment(chat.id, "Which color?", { userId: "local-board" });
@@ -887,7 +1015,8 @@ import {
       const replyRun = await runFor(chat.id, (opener ?? newer).id, { conversationSessionGeneration: 0 });
       if (opener) await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
         [newer.id]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, replyRun.id));
-      if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
+      if (scenario === "reacted") await db.insert(issueCommentReactions).values({ companyId, issueId: chat.id, commentId: newer.id, agentId, emoji: "👍", createdByRunId: replyRun.id });
+      else if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
       await db.update(heartbeatRuns).set({ status: scenario === "failed" ? "failed" : "succeeded",
         ...(scenario === "stale-session" ? { contextSnapshot: { ...replyRun.contextSnapshot, conversationSessionGeneration: 99 } } : {}) }).where(eq(heartbeatRuns.id, replyRun.id));
       const answerRun = await runFor(chat.id, first.id, { source: "issue.interaction.respond", interactionId: question.id,
@@ -895,7 +1024,7 @@ import {
       const prepared = await prepareConversationTurn(db, answerRun);
       const preparedContext: Record<string, unknown> = prepared.context;
       expect(preparedContext.wakeCommentId).toBe(first.id);
-      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "steered-answer", "new-message"].includes(scenario) ? newer.id : first.id);
+      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "steered-answer", "reacted", "new-message"].includes(scenario) ? newer.id : first.id);
       // A retry reuses the frozen boundary, even if another message has arrived.
       if (scenario === "new-message") await svc.addComment(chat.id, "New instructions while you answer", { userId: "local-board" });
       const retry = await prepareConversationTurn(db, { ...answerRun, contextSnapshot: prepared.context });
@@ -904,13 +1033,13 @@ import {
       await svc.addComment(chat.id, "You chose Blue.", { agentId, runId: answerRun.id });
       expect(await settleConversationTurn(db, { ...answerRun, status: "succeeded", contextSnapshot: prepared.context })).toBe(true);
       const [settled] = await db.select().from(issues).where(eq(issues.id, chat.id));
-      expect(settled.conversationState).toBe(["answered", "steered-answer"].includes(scenario) ? "waiting" : "active");
+      expect(settled.conversationState).toBe(["answered", "steered-answer", "reacted"].includes(scenario) ? "waiting" : "active");
       expect(retryContext.conversationReplayThroughCommentId).toBe(preparedContext.conversationReplayThroughCommentId);
       const replay = await conversationReplay(db, companyId, chat.id, first.id,
         preparedContext.conversationReplayThroughCommentId as string);
-      if (["answered", "steered-answer", "new-message"].includes(scenario)) {
+      if (["answered", "steered-answer", "reacted", "new-message"].includes(scenario)) {
         expect(replay).toContain("What is the capital of France?");
-        expect(replay).toContain("Paris.");
+        if (scenario !== "reacted") expect(replay).toContain("Paris.");
       } else {
         expect(replay).not.toContain("What is the capital of France?");
         expect(replay).not.toContain("Paris.");
@@ -918,6 +1047,24 @@ import {
       expect(replay).not.toContain("This request still needs an answer.");
       expect(replay).not.toContain("New instructions while you answer");
       expect(replay).not.toContain("You chose Blue.");
+    });
+
+    it("parks a turn that only reacted to the message", async () => {
+      const issue = await create();
+      const message = await issueService(db).addComment(issue.id, "Perfect, thanks!", { userId: "local-board" });
+      const run = await runFor(issue.id, message.id);
+      const prepared = await prepareConversationTurn(db, run);
+      const succeeded = { ...run, contextSnapshot: prepared.context, status: "succeeded" };
+      const react = (emoji: string, createdByRunId: string | null) => db.insert(issueCommentReactions)
+        .values({ companyId, issueId: issue.id, commentId: message.id, agentId, emoji, createdByRunId });
+      await react("🎉", null);
+      await react("👀", run.id);
+      expect(await settleConversationTurn(db, succeeded)).toBe(false);
+      await react("👍", run.id);
+      expect(await settleConversationTurn(db, { ...succeeded, status: "failed" })).toBe(false);
+      expect(await settleConversationTurn(db, succeeded)).toBe(true);
+      const [idle] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(isWaitingConversation(idle)).toBe(true);
     });
 
     it("only parks answered turns and preserves idle across recovery classification", async () => {
@@ -1348,7 +1495,7 @@ describe("chat prompt policy", () => {
   });
 
   it("tells chat overviews to state their observation time from the message timestamp", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in UTC, such as \"As of 15:26 UTC\"");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in the person's time zone when this prompt names it, such as \"As of 10:26 AM\", and otherwise in UTC, such as \"As of 15:26 UTC\"");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Use the time of the person's latest message, which this prompt lists with each new comment");
   });
 
@@ -1360,7 +1507,7 @@ describe("chat prompt policy", () => {
   });
 
   it("says how to read the company link prefix from a task identifier so agent links are not guessed", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("The company prefix is the part of a task identifier before its final hyphen and number: for task RUN-1 the prefix is RUN.");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("If none is stated, it is the part of a task identifier before its final hyphen and number: for task RUN-1 the prefix is RUN.");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Never build a prefix from the company name");
     const prompt = buildPaperclipTaskMarkdown({ issue: { id: "chat", identifier: "RUN-1", title: "Chat", workMode: "ask", conversationAgentId: "agent" } });
     expect(prompt).toContain("for task RUN-1 the prefix is RUN");
