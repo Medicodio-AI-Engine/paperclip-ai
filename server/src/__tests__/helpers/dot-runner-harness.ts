@@ -3,6 +3,9 @@ import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
 import { grokRoutineService } from "../../services/grok-bot/routine.js";
 import { accessService } from "../../services/access.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { issueService } from "../../services/issues.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -122,7 +125,7 @@ export function removeDotFixtureSubscriptions(principal: McpPrincipal, bindingId
   ));
 }
 
-export async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot" | "claude_duet"; now?: () => number } = {}, database = db) {
+export async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot" | "claude_duet"; now?: () => number; company?: typeof companies.$inferSelect } = {}, database = db) {
   const db = database;
   const provider = options.provider ?? "openai_dot";
   let fixtureFinished = false;
@@ -137,7 +140,7 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   if (provider === "claude_duet") await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true, enableNativeRunner: true });
   const userId = randomUUID();
   await db.insert(authUsers).values({ id: userId, name: "Dot operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
-  const [company] = await db.insert(companies).values({ name: "Dot test", issuePrefix: uniqueIssuePrefix("DT") }).returning();
+  const [company] = options.company ? [options.company] : await db.insert(companies).values({ name: "Dot test", issuePrefix: uniqueIssuePrefix("DT") }).returning();
   await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
   await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
   if (provider === "claude_duet") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:configure", true, userId);
@@ -223,6 +226,30 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   return { db, company: company!, agent: agent!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
 }
 
+export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: string, source: "session" | "mcp_oauth" | "board_key" = "session") {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", source, userId: f.userId, companyIds: [f.company.id] };
+    next();
+  });
+  app.use("/api", issueRoutes(f.db, createStorageService(createLocalDiskStorageProvider(root))));
+  app.use(errorHandler);
+  const path = `/api/issues/${issueId}`;
+  return {
+    respond: (interactionId: string, answers: { questionId: string; optionIds: string[] }[]) =>
+      request(app).post(`${path}/interactions/${interactionId}/respond`).send({ answers }).expect(200),
+    send: (body: string, clientRequestId = randomUUID(), extra: Record<string, unknown> = {}) =>
+      request(app).post(`${path}/comments`).send({ body, clientRequestId, ...extra }).expect(201),
+    async edit(commentId: string, body: string) {
+      const queue = await request(app).get(`${path}/queued-comments`).expect(200);
+      await request(app).patch(`${path}/queued-comments/${commentId}`).send({
+        body, queueId: queue.body.queueId, revision: queue.body.revision,
+      }).expect(200);
+    },
+  };
+}
+
 export async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includeMailboxItem = true) {
   const { db } = f;
   const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
@@ -275,14 +302,15 @@ export function grokTestClient(f: Awaited<ReturnType<typeof fixture>>, app = exp
   return Object.assign(call, { send });
 }
 
-export function holdGrokOperation(requestId: string) {
+export function holdGrokOperation(requestId: string | (() => string)) {
+  const target = () => typeof requestId === "string" ? requestId : requestId();
   let disconnected = false;
   const forwarded = Promise.withResolvers<boolean>();
   const release = Promise.withResolvers<void>();
   const wrapPort = (port: ReturnType<DotBroker["port"]>): ReturnType<DotBroker["port"]> => ({
     ...port,
     attach: async (send, revoke, checkpoint, isRunnerConnected) => port.attach(async operation => {
-      if (operation.requestId === requestId) {
+      if (operation.requestId === target()) {
         forwarded.resolve(true);
         await release.promise;
       }
@@ -306,7 +334,7 @@ export function holdGrokOperation(requestId: string) {
       const timer = new AbortController();
       try {
         const reached = await Promise.race([forwarded.promise, delay(timeout, false, { signal: timer.signal })]);
-        expect(reached, `Runner did not reach operation ${requestId}`).toBe(true);
+        expect(reached, `Runner did not reach operation ${target()}`).toBe(true);
       } finally {
         timer.abort();
       }
@@ -489,13 +517,10 @@ export function startExternalChatAssignment(
         conversationUserId: fixtureState.userId, createdByUserId: fixtureState.userId, conversationState: "waiting", status: "in_review",
       });
       if (origin === "after_reset") {
-        const command = await service.addComment(chat.id, "/new", { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
-        await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
-        if (provider === "claude_duet") {
-          const inbox = await call("paperclip_duet_inbox", {});
-          expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
-          await call("paperclip_duet_pick_up", { runId: inbox.pendingPickup.runId });
-        }
+        const command = provider === "claude_duet"
+          ? (await boardChat(fixtureState, chat.id).send("/new")).body
+          : await service.addComment(chat.id, "/new", { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
+        if (provider !== "claude_duet") await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
         resetRunId = await vi.waitFor(async () => {
           const [reset] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, chat.companyId), eq(heartbeatRuns.agentId, fixtureState.agent.id)));
@@ -519,14 +544,13 @@ export function startExternalChatAssignment(
       expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
       const runId: string = inbox.pendingPickup.runId;
       expect(await heartbeat.getRun(runId)).toMatchObject({ status: "queued", startedAt: null });
-      expect(inbox.items).toMatchObject(resetRunId ? [{ kind: "pickup", references: { runId: resetRunId } }] : []);
+      expect(inbox.items).toEqual([]);
       const pickup = () => call("paperclip_duet_pick_up", { runId });
       collected = performance.now();
       await Promise.all([pickup(), pickup()]);
       const pickups = await fixtureDb.select({ source: dotMailboxItems.sourceEventId }).from(dotMailboxItems).where(and(
         eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")));
-      const expected = resetRunId ? [resetRunId, runId] : [runId];
-      expect(pickups.map(row => row.source).sort()).toEqual(expected.map(id => `duet-pickup:${id}`).sort());
+      expect(pickups.map(row => row.source)).toEqual([`duet-pickup:${runId}`]);
     }
     const assignment = await vi.waitFor(async () => {
       if (shutdown.signal.aborted) return null;
@@ -543,14 +567,20 @@ export function startExternalChatAssignment(
     shutdown.signal.throwIfAborted();
     if (assignment instanceof Error) throw assignment;
     if (!assignment) throw new Error(`${providerName} chat offer unavailable`);
+    let inlineOffer;
     if (provider === "openai_dot") {
       await fixtureState.tickDotEvents();
       expect(fixtureState.received.some(event => event.data?.kind === "assignment")).toBe(true);
       expect(JSON.stringify(fixtureState.received)).not.toContain(prompt);
-      expect((await call("paperclip_dot_inbox", { after: 0 })).items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
+      const inbox = await call("paperclip_dot_inbox", { after: 0, ...(includeAssignment ? { includeAssignment: true } : {}) });
+      if (includeAssignment) {
+        inlineOffer = inbox.pendingOffer?.assignment;
+        expect(inlineOffer).toMatchObject({ assignmentId: assignment.id, status: "offered", revision: assignment.revision });
+      }
+      expect(inbox.items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
     }
     const work = origin === "grok" || provider !== "grok_bot"
-      ? await call(`${prefix}_read`, { assignmentId: assignment.id })
+      ? inlineOffer ?? await call(`${prefix}_read`, { assignmentId: assignment.id })
       : (await receiveGrokOffer(fixtureState, assignment.id, call, includeAssignment)).work;
     expect(work).toMatchObject({
       text: expect.stringContaining(prompt),
